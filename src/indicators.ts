@@ -69,3 +69,29 @@ export class Momentum {
     return first > 0 ? last / first - 1 : null;
   }
 }
+
+/**
+ * Simple moving average over the last `window` closes. Null until the window
+ * is full, so the mean is always a real average over a full window and never
+ * a 1-2 value average from the warm-up: a dip signal needs a settled mean.
+ */
+export class Sma {
+  private readonly size: number;
+  private window: number[] = [];
+  private sum = 0;
+
+  constructor(window: number) {
+    this.size = window;
+  }
+
+  update(x: number): number | null {
+    this.window.push(x);
+    this.sum += x;
+    if (this.window.length > this.size) this.sum -= this.window.shift()!;
+    return this.mean;
+  }
+
+  get mean(): number | null {
+    return this.window.length < this.size ? null : this.sum / this.size;
+  }
+}

@@ -1,32 +1,38 @@
-# Strategy: trend following with a trailing stop and a drawdown guard
+# Strategy: mean reversion — buy the dip, ride the recovery
 
-The score is `final BTC × (1 − worst drawdown)`, so this bot is built to ride
-real trends and to give back as little as possible when one turns. It trades
-ETH, SOL and RAY against BTC on 15-minute candles, starting from 1 BTC.
+The score is `final BTC × (1 − worst drawdown)`, so this bot is built to buy
+cheap and to give back as little as possible when a dip keeps dipping. It
+trades ETH, SOL and RAY against BTC on 15-minute candles, starting from 1 BTC.
 
 ## How it decides
 
-Per asset it keeps a short EMA (8 steps) and a long EMA (32 steps) of closes,
-plus the highest close of the last 24 steps.
+Per asset it keeps a 20-step simple moving average of closes.
 
-- **Buy.** When the short EMA moves above the long EMA by more than the entry
-  band (0.3%) the asset is armed, and while armed and trending up the bot
-  buys: 50% of total holdings on a moderate trend, 100% on a strong one
-  (short EMA more than 2% above the long EMA). A buy is capped at 95% of the
-  cash actually free, so the replay can never reject it for insufficient BTC.
-- **Sell (trend exit).** When the short EMA falls below the long EMA by more
-  than the exit band (1%) — and the position has been held at least 12 steps,
-  so one-step noise cannot flip it — the bot sells the whole position.
-- **Sell (trailing stop).** When the close drops 4% below its 24-step peak,
-  the bot sells the whole position immediately.
+- **Buy.** When the close falls 1.2% below the mean, the bot buys 100% of
+  total holdings. A buy is capped at 95% of the cash actually free, so the
+  replay can never reject it for insufficient BTC. There is no trend filter:
+  the practice window's dips are the signal, and requiring the mean to sit
+  above a longer mean cost entries without improving the score.
+- **Sell (take profit).** When the close recovers to 5% above the mean, the
+  bot sells the whole position. Selling at the mean itself was tried and
+  rejected: it exits too early in a rising market (the pure mean-reversion
+  version scored 1.02), so the take-profit sits above the mean and the stop
+  and the time exit do the rest.
+- **Sell (trailing stop).** When the close drops 4% below its highest close
+  since the position opened, the bot sells the whole position immediately —
+  a dip that keeps dipping is the failure mode of mean reversion, and the
+  stop is what bounds it. The stop fires even inside the minimum hold.
+- **Sell (time exit).** When the position has been held 120 steps (~30 hours)
+  without recovering, the bot sells and frees the cash for the next dip.
 - **Drawdown guard.** When total holdings fall 6% below their running peak,
-  the bot sells every position to BTC and stays flat until a fresh cross up
-  clears the guard.
+  the bot sells every position to BTC and stays flat until a dip signal (or
+  a recovery to the mean) clears the guard.
 - **Never on the last step.** An order decided on the last step does not fill,
   so the bot holds there. Every line is answered, even when the answer is hold.
 
-After a sell the asset needs a fresh cross up to re-arm, so a whipsaw cannot
-buy it straight back.
+After a sell the asset re-arms only once the price has recovered to the mean,
+so a stop-out cannot buy straight back into the same fall, and a sell is
+followed by a 3-step cooldown before the same asset can be bought again.
 
 ## Bookkeeping
 
@@ -35,67 +41,61 @@ knows its orders and the next open, so it can compute positions, the BTC
 balance and total holdings the same way the replay does. A pending order is
 applied when its asset's next line arrives (using that line's open); an order
 whose asset shows no candle at the next step is dropped as rejected. All
-prices are compared as integers; the EMAs use plain floating-point math, which
-is deterministic, so two runs give identical decisions on every line.
+prices are compared as integers; the mean uses plain floating-point math,
+which is deterministic, so two runs give identical decisions on every line.
 
 ## Why these parameters
 
 Tuned on the practice window (288 steps, 2026-12-01–2026-12-04) with a local
-backtester that replays the house engine exactly:
-
-- A 1% entry band waits until step ~231 and misses the move — the practice
-  trends separate the EMAs by well under 1% — so the entry band is 0.3% and
-  the exit band is 1% (asymmetric: enter early, exit only on a real reversal).
-- A 12-step minimum hold plus the exit band cut the whipsaw: the first
-  version (EMA 6/24, no band) made 54 trades and scored 0.813; the tuned
-  version makes 2 trades.
-- A 48-step momentum filter for entries was tried and rejected: it delayed
-  entry, so the bot bought higher and its drawdown grew.
-- Practice result: **score 1.065 BTC** (final 1.090 BTC, worst drawdown
-  2.31%, 2 trades) vs the momentum baseline's 0.621 and holding's 1.000.
-  The first half of the practice window is flat (alts +0.1%/−0.9%/+0.4% vs
-  BTC) and the bot scores 0.982 there; the second half trends and it scores
-  1.039. That is the trade a trend follower makes: it gives back a little in
-  a flat market and wins in a trending one.
-
-## Retune (December 2026): why the bot still trades this way
-
-After the server dev grade came back at 1.065 BTC (rank 516 of 4,162 — far
-outside the 3 paid places), the bot was retuned against the same practice
-window, with every candidate judged on the full window AND on each half
-(steps 0–143 flat, 144–287 rally), and accepted only if it beat 1.065 on
-all three and sat on a plateau. About 115 configurations were tried; none
-beat the submitted bot. The evidence:
+backtester that replays the house engine exactly, over roughly 1,000
+configurations in six grids:
 
 - The 15-minute BTC-ratio returns are mean-reverting (lag-1 autocorrelation
-  −0.13 to −0.16) and each trade costs 0.3%, so reacting faster loses:
-  level re-entry after a stop-out (16 trades) scored 0.999, a momentum
-  rotation bot (60 trades) 0.834, a tight 2% guard with fast re-entry (63
-  trades) 0.863. The house momentum baseline (440 trades) scores 0.621.
-- The worst drawdown (2.31%) sits at step 222, a mid-rally pullback — not in
-  the flat half — so delaying entry (confirmation streaks) or tightening the
-  stop does not cut it; both scored worse (1.044–1.054).
-- A perfect-foresight replay of the window caps at 1.447, so the leaderboard
-  top (~1.43) is near the future-knowing optimum and not a target a causal
-  bot can chase; chasing it would be fitting this window's noise.
-- The submitted bot is therefore kept as-is: buy early on a confirmed EMA
-  trend, hold the rally, exit only on a real reversal or a 4% trailing stop.
+  −0.13 to −0.16), but the dips are small: the per-step standard deviation
+  is 0.31–0.46%, and a dip of 1% below a 16-step mean is followed by only
+  +0.2–0.5% over the next 4–8 steps — barely the 0.6% round-trip fee. So a
+  pure mean-reversion bot that sells at the mean scores only 1.02.
+- The winning shape buys the dip and then RIDES the recovery: a 5% take
+  profit above the mean, a 4% trailing stop and a 120-step time exit. It
+  makes 4 trades in the window: two round trips in RAY, each bought 1.2%
+  below its 20-step mean and sold 5–11% higher.
+- The chosen config sits on a plateau, not a spike: the final grid's median
+  is 1.083, 16 of its 36 configs score above 1.09, and neighbours score
+  1.096–1.105 (mean window 16–32, dip 1.0–1.5%, exit 2–8% above the mean).
+  A 48-step time exit collapses the score to 0.986 (it sells mid-rally), and
+  a 0.5% dip to 1.056 (too many fee-bleeding entries).
+- Practice result: **score 1.111 BTC** (final 1.146 BTC, worst drawdown
+  3.00%, 4 trades) vs the submitted trend follower's 1.065 (final 1.090,
+  drawdown 2.31%, 2 trades), the momentum baseline's 0.621, holding's 1.000
+  and an equal-thirds buy-and-hold's 1.054 (final 1.081, drawdown 2.45%).
+  On the halves the bot scores 0.998 in the flat first half (steps 0–143)
+  and 1.075 in the rallying second half (steps 144–287) — better than the
+  trend follower on both (0.982 and 1.039).
+
+## What this replaces
+
+The first submitted version was a trend follower (EMA 8/32, 12-step minimum
+hold, 4% trailing stop, 6% drawdown guard): practice score 1.065 BTC, server
+dev grade confirmed identical, rank 516 of 4,162 — far outside the 3 paid
+places. A retune of ~115 trend-following configurations found nothing better
+(more reactive trading loses: the returns are mean-reverting and each trade
+costs 0.3%). This version keeps the same guard and stop but buys dips
+instead of chasing crosses, which is what the data actually rewards. The EMA
+trend-following and momentum-rotation modes remain in the code (`mode: 'ema'`
+/ `'rot'`, off by default) as tuning alternatives, not as the submitted
+strategy.
 
 ## Other modes (off by default, for tuning only)
 
 `BTC_LEDGER_PARAMS` may carry a JSON object overriding any parameter; the
 grading sandbox sets no such variable, so the defaults above apply.
 
-- `entryMode: 'level'` — buy whenever the fast EMA sits above the slow one
-  by the entry band, instead of only on a fresh cross, so the bot can
-  re-enter a rally it was stopped out of. `cooldownSteps` (default 3) paces
-  the re-buy after any sell, in both entry modes.
+- `mode: 'ema'` — the original trend follower: EMA 8/32 with entry/exit
+  bands, `entryMode: 'cross'` or `'level'`, `scaleIn`, `rotateMargin`,
+  `confirmSteps`.
 - `mode: 'rot'` — momentum rotation: hold the single strongest asset by
   K-step return (`momWindow`, `enterScore`, `exitScore`, `topMargin`,
   `strongScore`), or BTC when none clears the entry score.
-- `confirmSteps` — buy only after the fast EMA has sat above the slow one
-  for this many consecutive lines.
-- `scaleIn` — top a partial position up toward `maxAssetPct` when the trend
-  strengthens past `strongTrend`.
-- `rotateMargin` — sell the weakest held asset into a much stronger one when
-  free cash is too low to buy it.
+- Mean-reversion knobs: `mrMeanWindow`, `mrTrendWindow` (0 disables the
+  trend filter), `mrDip`, `mrExit`, `mrStopPct`, `mrMaxHold` (0 disables
+  the time exit), `mrBuyPct`, `mrMinHold`, `mrCooldown`.
