@@ -42,3 +42,30 @@ export class RollingPeak {
     return best;
   }
 }
+
+/**
+ * K-step momentum: the return of the last close over the close `window`
+ * steps ago. Null until the window is full. A plain return, not a fitted
+ * indicator: it asks only whether the asset has actually moved up lately.
+ */
+export class Momentum {
+  private readonly size: number;
+  private window: number[] = [];
+
+  constructor(window: number) {
+    this.size = window + 1; // need window + 1 closes for a window-step return
+  }
+
+  update(x: number): number | null {
+    this.window.push(x);
+    if (this.window.length > this.size) this.window.shift();
+    return this.score;
+  }
+
+  get score(): number | null {
+    if (this.window.length < this.size) return null;
+    const first = this.window[0];
+    const last = this.window[this.window.length - 1];
+    return first > 0 ? last / first - 1 : null;
+  }
+}

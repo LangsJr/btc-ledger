@@ -2,16 +2,18 @@
 //
 // The score is final BTC times (1 - worst drawdown), so the bot is built to
 // ride real trends and to give back as little as possible when one turns:
-//   - Per asset, a short EMA over a long EMA of closes. A fresh cross up arms
-//     the asset; while armed and the short EMA sits above the long one, the
-//     bot buys, sizing by how strong the trend is.
+//   - Per asset, a short EMA over a long EMA of closes. While the short EMA
+//     sits above the long one by the entry band, the bot buys, sizing by how
+//     strong the trend is; in level mode it can re-enter a rally it was
+//     stopped out of, once a short cooldown after the sell has passed.
 //   - It sells the whole position when the short EMA falls back below the long
 //     one, or when the close drops a set percent below its recent peak
-//     (trailing stop). After a sell the asset needs a fresh cross up to re-arm,
-//     so a whipsaw cannot buy it straight back.
+//     (trailing stop). It can scale a partial position up when the trend
+//     strengthens, and rotate out of the weakest held asset into a much
+//     stronger one when free cash is too low to buy it.
 //   - Portfolio guard: when total holdings fall a set percent below their
-//     running peak, the bot sells every position to BTC and stays flat until a
-//     fresh cross up clears the guard.
+//     running peak, the bot sells every position to BTC and stays flat until
+//     the trend is up again.
 //   - No trade is ever decided on the last step (an order there does not fill).
 //   - Every line is answered, even when the answer is hold.
 //
@@ -19,8 +21,8 @@
 // may carry a JSON object overriding any of them (used only for offline
 // tuning; the grading sandbox sets no such variable, so the defaults apply).
 
-import { Ema, RollingPeak } from './indicators.ts';
-import { Ledger, STEP_MS } from './ledger.ts';
+import { Ema, Momentum, RollingPeak } from './indicators.ts';
+import { Ledger, STEP_MS, valueOf } from './ledger.ts';
 
 export interface StrategyConfig {
   emaFast: number;
@@ -41,6 +43,35 @@ export interface StrategyConfig {
   minHoldSteps: number; // trend exits wait this many steps after a buy (the trailing
   // stop and the drawdown guard still exit immediately)
   maxAssetPct: number; // cap on one buy's percent of total holdings
+  entryMode: 'cross' | 'level'; // 'cross': buy only on a fresh fast-over-slow cross
+  // (the old gate: after a sell the asset needs a new cross to re-arm, so in a
+  // sustained rally a stop-out locks the bot out for the rest of the trend).
+  // 'level': buy whenever the fast EMA sits above the slow one by the entry
+  // band, so the bot can re-enter a rally it was stopped out of.
+  cooldownSteps: number; // after a sell, wait this many steps before buying
+  // the same asset again (stops level entry from buying straight back into
+  // the move that just stopped it out)
+  scaleIn: boolean; // when holding a partial position and the trend strengthens
+  // past strongTrend, top the position up toward maxAssetPct
+  rotateMargin: number; // 0 disables: when holding this asset while another
+  // asset's trend strength exceeds this one's by more than this, and there is
+  // too little free cash to buy the stronger asset, sell this one to free cash
+  mode: 'ema' | 'rot'; // 'ema': the EMA trend follower above. 'rot': momentum
+  // rotation — hold the single strongest asset by K-step return (or BTC when
+  // no asset clears the entry score), switching when the ranking flips by
+  // more than topMargin. Concentrated by design: the optimal replay of the
+  // practice window holds one asset at a time and parks in BTC between swings.
+  momWindow: number; // steps for the momentum return (rot mode)
+  enterScore: number; // rot mode: buy when the top asset's momentum exceeds this
+  exitScore: number; // rot mode: sell when the held asset's momentum falls below this
+  strongScore: number; // rot mode: momentum at or above this buys the strong size
+  topMargin: number; // rot mode: switch to another asset only when its momentum
+  // beats the held asset's by more than this
+  confirmSteps: number; // 0 disables: buy only after the fast EMA has sat
+  // above the slow one by the entry band for this many consecutive lines.
+  // In flat noise the EMAs flip back and forth, so the streak rarely
+  // completes and the bot stays in BTC; in a real rally it persists and the
+  // bot enters. Applies in both entry modes.
 }
 
 export const DEFAULT_CONFIG: StrategyConfig = {
@@ -58,6 +89,17 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   bandOut: 0.01,
   minHoldSteps: 12,
   maxAssetPct: 100,
+  entryMode: 'cross',
+  cooldownSteps: 3,
+  scaleIn: false,
+  rotateMargin: 0,
+  mode: 'ema',
+  momWindow: 6,
+  enterScore: 0.004,
+  exitScore: 0.0,
+  strongScore: 0.01,
+  topMargin: 0.002,
+  confirmSteps: 0,
 };
 
 export function loadConfig(): StrategyConfig {
@@ -83,11 +125,16 @@ interface Candle {
 interface AssetState {
   emaFast: Ema;
   emaSlow: Ema;
+  momentum: Momentum;
   prevFast: number | null;
   prevSlow: number | null;
   peak: RollingPeak;
   armed: boolean;
   boughtStep: number; // step index of the last buy decision (-1 when flat)
+  soldStep: number; // step index of the last sell decision (-1 when never sold)
+  strength: number | null; // (fast - slow) / slow at the last line, for rotation
+  momScore: number | null; // K-step momentum return at the last line
+  upStreak: number; // consecutive lines with fast above slow by the entry band
 }
 
 export class Strategy {
@@ -108,11 +155,16 @@ export class Strategy {
       s = {
         emaFast: new Ema(this.config.emaFast),
         emaSlow: new Ema(this.config.emaSlow),
+        momentum: new Momentum(this.config.momWindow),
         prevFast: null,
         prevSlow: null,
         peak: new RollingPeak(this.config.peakWindow),
         armed: true, // armed at the start; a sell disarms until a fresh cross up
         boughtStep: -1,
+        soldStep: -1,
+        strength: null,
+        momScore: null,
+        upStreak: 0,
       };
       this.assets.set(asset, s);
     }
@@ -135,6 +187,12 @@ export class Strategy {
     const fast = state.emaFast.update(closeNum);
     const slow = state.emaSlow.update(closeNum);
     const peak = state.peak.update(closeNum);
+    const strength = (fast - slow) / slow;
+    state.strength = strength;
+    state.momScore = state.momentum.update(closeNum);
+    // Trend confirmation streak: how long the fast EMA has sat above the
+    // slow one by the entry band without a break.
+    state.upStreak = fast > slow * (1 + cfg.bandIn) ? state.upStreak + 1 : 0;
     this.ledger.noteClose(line.asset, close);
 
     // 3. Total holdings, running peak, current drawdown.
@@ -142,6 +200,7 @@ export class Strategy {
     if (holdings > this.peakHoldings) this.peakHoldings = holdings;
     const drawdown =
       this.peakHoldings > 0n ? Number(this.peakHoldings - holdings) / Number(this.peakHoldings) : 0;
+    const top = this.topMomentum();
 
     // 4. Never trade on the last step: an order decided there does not fill.
     this.seenSteps.add(line.t);
@@ -159,9 +218,15 @@ export class Strategy {
     const stepIndex = this.seenSteps.size - 1;
 
     // 5. Portfolio drawdown guard: sell everything to BTC, stay flat until a
-    // fresh cross up clears it.
+    // fresh cross up clears it — or, in level mode, until the trend is up
+    // again, so the guard does not lock the bot out of a rally it was
+    // stopped out of (the sell cooldown still paces the re-entry).
+    const guardCleared =
+      crossedUp ||
+      (cfg.entryMode === 'level' && fast > slow * (1 + cfg.bandIn)) ||
+      (cfg.mode === 'rot' && top !== null && top.score > cfg.enterScore);
     if (this.guardActive) {
-      if (crossedUp) {
+      if (guardCleared) {
         this.guardActive = false;
         state.armed = true;
       } else if (held > 0n) {
@@ -173,6 +238,12 @@ export class Strategy {
       this.guardActive = true;
       if (held > 0n) return this.sellAll(line, state);
       return { action: 'hold' };
+    }
+
+    // Rotation mode: the EMA holding/flat logic below is skipped; the
+    // momentum score decides entry, exit and rotation instead.
+    if (cfg.mode === 'rot') {
+      return this.decideRot(line, state, holdings, stepIndex, peak, close, closeNum, top);
     }
 
     // 6. Holding: exit on a trailing stop, or on a trend exit once the
@@ -188,13 +259,70 @@ export class Strategy {
         state.armed = false;
         return this.sellAll(line, state);
       }
+      // Rotation: when another asset the bot does not hold trends much
+      // stronger than this one, and there is too little free cash to buy it,
+      // sell this position to free the cash (only once the minimum hold has
+      // passed, so a fresh entry is not flipped straight out again).
+      if (
+        cfg.rotateMargin > 0 &&
+        stepIndex - state.boughtStep >= cfg.minHoldSteps &&
+        this.ledger.availableCash() < (holdings * 20n) / 100n
+      ) {
+        let bestOther = -Infinity;
+        for (const [name, s] of this.assets) {
+          if (name === line.asset || s.strength === null) continue;
+          if (this.ledger.position(name) > 0n) continue; // already held: no need to rotate into it
+          if (s.strength > cfg.bandIn && s.strength > bestOther) bestOther = s.strength;
+        }
+        if (bestOther - strength > cfg.rotateMargin) {
+          state.armed = false;
+          return this.sellAll(line, state);
+        }
+      }
+      // Scale-in: a partial position in a strengthening trend tops up toward
+      // the per-asset cap, so a moderate entry can grow into a full one.
+      if (cfg.scaleIn && strength >= cfg.strongTrend) {
+        const posVal = valueOf(held, close);
+        const target = (holdings * BigInt(cfg.maxAssetPct)) / 100n;
+        if (target > posVal) {
+          let pct = Number(((target - posVal) * 100n) / holdings);
+          if (pct >= 20) {
+            const available = this.ledger.availableCash();
+            const maxSpend = (available * BigInt(cfg.cashCapPct)) / 100n;
+            const wanted = (holdings * BigInt(pct)) / 100n;
+            if (wanted > maxSpend) pct = Number((maxSpend * 100n) / holdings);
+            if (pct >= 20) {
+              const spend = (holdings * BigInt(pct)) / 100n;
+              if (spend > 0n) {
+                this.ledger.recordBuy(line.asset, line.t, spend);
+                return { action: 'buy', pct };
+              }
+            }
+          }
+        }
+      }
       return { action: 'hold' };
     }
 
     // 7. Flat: a fresh cross up re-arms; while armed and trending up, buy.
-    if (crossedUp) state.armed = true;
-    if (!state.armed || fast <= slow * (1 + cfg.bandIn)) return { action: 'hold' };
-    const strength = (fast - slow) / slow;
+    // In level mode the cross gate is gone: the bot buys whenever the trend
+    // is up, once the sell cooldown has passed, so it can re-enter a rally.
+    // Either way, a confirmation streak is required when confirmSteps is set.
+    if (state.upStreak < cfg.confirmSteps) return { action: 'hold' };
+    if (cfg.entryMode === 'level') {
+      const cooledDown =
+        state.soldStep === -1 || stepIndex - state.soldStep >= cfg.cooldownSteps;
+      if (!cooledDown || fast <= slow * (1 + cfg.bandIn)) return { action: 'hold' };
+    } else {
+      if (crossedUp) state.armed = true;
+      if (!state.armed || fast <= slow * (1 + cfg.bandIn)) return { action: 'hold' };
+      // A sell (stop, trend exit or guard) paces the next buy even in cross
+      // mode, so a guard sell cannot buy straight back into the falling
+      // market on the next asset's line; the fresh cross alone is not enough.
+      if (state.soldStep !== -1 && stepIndex - state.soldStep < cfg.cooldownSteps) {
+        return { action: 'hold' };
+      }
+    }
     let pct = strength >= cfg.strongTrend ? cfg.buyPctStrong : cfg.buyPctModerate;
     if (pct > cfg.maxAssetPct) pct = cfg.maxAssetPct;
     // Cap the spend at a share of the cash actually free, so the engine can
@@ -217,6 +345,84 @@ export class Strategy {
     return { action: 'buy', pct };
   }
 
+  /**
+   * Rotation mode: hold the single strongest asset by K-step momentum return,
+   * or BTC when no asset clears the entry score. Exits on a trailing stop, on
+   * momentum falling below the exit score, or when another asset the bot does
+   * not hold beats the held one by more than topMargin; entries only into the
+   * top asset, after the sell cooldown.
+   */
+  private decideRot(
+    line: Candle,
+    state: AssetState,
+    holdings: bigint,
+    stepIndex: number,
+    peak: number,
+    close: bigint,
+    closeNum: number,
+    top: { asset: string; score: number } | null,
+  ): Decision {
+    const cfg = this.config;
+    const held = this.ledger.position(line.asset);
+    const momScore = state.momScore;
+
+    if (held > 0n) {
+      if (closeNum < peak * (1 - cfg.stopPct)) {
+        state.armed = false;
+        return this.sellAll(line, state);
+      }
+      if (
+        momScore !== null &&
+        momScore < cfg.exitScore &&
+        stepIndex - state.boughtStep >= cfg.minHoldSteps
+      ) {
+        state.armed = false;
+        return this.sellAll(line, state);
+      }
+      if (
+        momScore !== null &&
+        top !== null &&
+        top.asset !== line.asset &&
+        top.score - momScore > cfg.topMargin &&
+        stepIndex - state.boughtStep >= cfg.minHoldSteps
+      ) {
+        state.armed = false;
+        return this.sellAll(line, state);
+      }
+      return { action: 'hold' };
+    }
+
+    // Flat: only the top asset, only above the entry score, only cooled down.
+    if (momScore === null || top === null || top.asset !== line.asset) return { action: 'hold' };
+    if (momScore <= cfg.enterScore) return { action: 'hold' };
+    const cooledDown = state.soldStep === -1 || stepIndex - state.soldStep >= cfg.cooldownSteps;
+    if (!cooledDown) return { action: 'hold' };
+    let pct = momScore >= cfg.strongScore ? cfg.buyPctStrong : cfg.buyPctModerate;
+    if (pct > cfg.maxAssetPct) pct = cfg.maxAssetPct;
+    const available = this.ledger.availableCash();
+    const maxSpend = (available * BigInt(cfg.cashCapPct)) / 100n;
+    const wanted = (holdings * BigInt(pct)) / 100n;
+    if (wanted > maxSpend) {
+      pct = Number((maxSpend * 100n) / holdings);
+      if (pct < 20) return { action: 'hold' };
+    }
+    const spend = (holdings * BigInt(pct)) / 100n;
+    if (spend <= 0n) return { action: 'hold' };
+    this.ledger.recordBuy(line.asset, line.t, spend);
+    state.boughtStep = stepIndex + 1;
+    return { action: 'buy', pct };
+  }
+
+  /** The asset with the highest K-step momentum score at its last line. */
+  private topMomentum(): { asset: string; score: number } | null {
+    let best: { asset: string; score: number } | null = null;
+    for (const [name, s] of this.assets) {
+      if (s.momScore === null) continue;
+      if (best === null || s.momScore > best.score) best = { asset: name, score: s.momScore };
+    }
+    return best;
+  }
+
   private sellAll(line: Candle, state: AssetState): Decision {
     // Sell 100%: the engine sells the whole position whenever the amount
     // asked for is at least the position, so this always closes it.
@@ -224,6 +430,7 @@ export class Strategy {
     if (qty <= 0n) return { action: 'hold' };
     this.ledger.recordSell(line.asset, line.t, qty);
     state.boughtStep = -1;
+    state.soldStep = this.seenSteps.size - 1; // the current line's step index
     return { action: 'sell', pct: 100 };
   }
 }

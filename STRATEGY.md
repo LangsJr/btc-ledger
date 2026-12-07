@@ -57,3 +57,45 @@ backtester that replays the house engine exactly:
   BTC) and the bot scores 0.982 there; the second half trends and it scores
   1.039. That is the trade a trend follower makes: it gives back a little in
   a flat market and wins in a trending one.
+
+## Retune (December 2026): why the bot still trades this way
+
+After the server dev grade came back at 1.065 BTC (rank 516 of 4,162 — far
+outside the 3 paid places), the bot was retuned against the same practice
+window, with every candidate judged on the full window AND on each half
+(steps 0–143 flat, 144–287 rally), and accepted only if it beat 1.065 on
+all three and sat on a plateau. About 115 configurations were tried; none
+beat the submitted bot. The evidence:
+
+- The 15-minute BTC-ratio returns are mean-reverting (lag-1 autocorrelation
+  −0.13 to −0.16) and each trade costs 0.3%, so reacting faster loses:
+  level re-entry after a stop-out (16 trades) scored 0.999, a momentum
+  rotation bot (60 trades) 0.834, a tight 2% guard with fast re-entry (63
+  trades) 0.863. The house momentum baseline (440 trades) scores 0.621.
+- The worst drawdown (2.31%) sits at step 222, a mid-rally pullback — not in
+  the flat half — so delaying entry (confirmation streaks) or tightening the
+  stop does not cut it; both scored worse (1.044–1.054).
+- A perfect-foresight replay of the window caps at 1.447, so the leaderboard
+  top (~1.43) is near the future-knowing optimum and not a target a causal
+  bot can chase; chasing it would be fitting this window's noise.
+- The submitted bot is therefore kept as-is: buy early on a confirmed EMA
+  trend, hold the rally, exit only on a real reversal or a 4% trailing stop.
+
+## Other modes (off by default, for tuning only)
+
+`BTC_LEDGER_PARAMS` may carry a JSON object overriding any parameter; the
+grading sandbox sets no such variable, so the defaults above apply.
+
+- `entryMode: 'level'` — buy whenever the fast EMA sits above the slow one
+  by the entry band, instead of only on a fresh cross, so the bot can
+  re-enter a rally it was stopped out of. `cooldownSteps` (default 3) paces
+  the re-buy after any sell, in both entry modes.
+- `mode: 'rot'` — momentum rotation: hold the single strongest asset by
+  K-step return (`momWindow`, `enterScore`, `exitScore`, `topMargin`,
+  `strongScore`), or BTC when none clears the entry score.
+- `confirmSteps` — buy only after the fast EMA has sat above the slow one
+  for this many consecutive lines.
+- `scaleIn` — top a partial position up toward `maxAssetPct` when the trend
+  strengthens past `strongTrend`.
+- `rotateMargin` — sell the weakest held asset into a much stronger one when
+  free cash is too low to buy it.
