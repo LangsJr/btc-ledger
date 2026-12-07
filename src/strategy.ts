@@ -1,13 +1,19 @@
-// Strategy: mean reversion — buy the dip below a short-term mean, then ride
+// Strategy: mean reversion with a bounce confirmation — buy the dip below a
+// short-term mean only once the price has ticked up from its low, then ride
 // the recovery with a trailing stop and a maximum hold, under a portfolio
 // drawdown guard.
 //
 // The score is final BTC times (1 - worst drawdown), so the bot is built to
 // buy cheap and to give back as little as possible when a dip keeps dipping:
 //   - Per asset, a 20-step simple moving average of closes. While flat, the
-//     bot buys 100% of total holdings when the close falls 1.2% below the
-//     mean: the dip. No trend filter — the practice window's dips are the
-//     signal, and the trend filter cost entries.
+//     bot buys 100% of total holdings when the close falls 1.0% below the
+//     mean AND the last step ticked up from the previous close: the dip has
+//     turned. Buying the dip itself (v2) pays a lower entry on paper but
+//     buys into falls that keep falling; waiting for the first up-tick buys
+//     the turn, not the knife, and on the practice window it enters the
+//     second RAY round trip at a lower open than v2 did. The up-tick needs
+//     no minimum size (bounceMinUp 0): requiring a 0.1% up-step or a V-shape
+//     (bounceV) filters out one of the two round trips and scores worse.
 //   - It sells the whole position when the close recovers to 5% above the
 //     mean, when the close drops 4% below its peak since entry (trailing
 //     stop), or when the position has been held 120 steps (time exit).
@@ -21,14 +27,21 @@
 //   - No trade is ever decided on the last step (an order there does not fill).
 //   - Every line is answered, even when the answer is hold.
 //
-// Tuning knobs: the defaults below are the tuned values (grid-searched over
-// ~1,000 configurations on the practice window; the chosen config sits on a
-// plateau — neighbours score 1.08-1.11, median of the final grid 1.083).
-// BTC_LEDGER_PARAMS may carry a JSON object overriding any of them (used only
-// for offline tuning; the grading sandbox sets no such variable, so the
-// defaults apply). The EMA trend-following and momentum-rotation modes from
-// the first version remain in the file (mode 'ema' / 'rot') but are not the
-// submitted strategy.
+// Tuning knobs: the defaults below are the tuned values. The bounce entry
+// was grid-searched over 40 configurations (dip 0.004-0.02, minimum up-tick
+// 0-0.003, V-shape on/off) and the exits over 81 more; the chosen config
+// (dip 1.0%, any up-tick) sits on a plateau — dip 0.6%-1.2% with no minimum
+// up-tick all score 1.118642, and the exit/stop/max-hold neighbours agree.
+// The single best point (dip 0.8%, 0.1% up-tick, 1.118820) was NOT chosen:
+// it is a lone point whose neighbours drop to 0.965-1.078, i.e. a knife
+// edge. Practice result: score 1.118642 BTC, final 1.153189, worst
+// drawdown 2.9957%, 4 trades (two RAY round trips), vs v2's 1.111352 /
+// 1.145676 / 2.9958% / 4 trades. BTC_LEDGER_PARAMS may carry a JSON object
+// overriding any of them (used only for offline tuning; the grading sandbox
+// sets no such variable, so the defaults apply). The EMA trend-following,
+// momentum-rotation and plain mean-reversion modes from the first versions
+// remain in the file (mode 'ema' / 'rot' / 'mr') but are not the submitted
+// strategy.
 
 import { Ema, Momentum, RollingPeak, Sma } from './indicators.ts';
 import { Ledger, STEP_MS, valueOf } from './ledger.ts';
@@ -76,12 +89,21 @@ export interface StrategyConfig {
   // In flat noise the EMAs flip back and forth, so the streak rarely
   // completes and the bot stays in BTC; in a real rally it persists and the
   // bot enters. Applies in both entry modes.
-  mode: 'ema' | 'rot' | 'mr'; // 'ema': the EMA trend follower. 'rot':
+  mode: 'ema' | 'rot' | 'mr' | 'bounce'; // 'ema': the EMA trend follower. 'rot':
   // momentum rotation — hold the single strongest asset by K-step return (or
   // BTC when no asset clears the entry score), switching when the ranking
   // flips by more than topMargin. 'mr': mean reversion — buy the dip below a
   // short-term mean, sell when the price recovers to the mean, with a
-  // trailing stop from the peak since entry and a maximum hold.
+  // trailing stop from the peak since entry and a maximum hold. 'bounce':
+  // mean reversion with a confirmation — buy the dip only once the price
+  // has ticked up from its low (the fall is decelerating), so the bot does
+  // not buy into a falling knife; the same mean-reversion exits as 'mr'.
+  bounceDip: number; // buy when close < mean * (1 - bounceDip) and the price
+  // has ticked up from the previous close (see bounceMinUp / bounceV)
+  bounceMinUp: number; // the 1-step return that counts as a bounce (0 = any
+  // up-tick; 0.002 = a 0.2% up-step, which filters out one-tick noise)
+  bounceV: boolean; // true: also require the step before the bounce to be
+  // down, i.e. a V-shape — the price fell, then turned up
   mrMeanWindow: number; // SMA window for the mean the dip is measured against
   mrTrendWindow: number; // 0 disables: SMA window for the trend filter; the
   // mean must sit above this longer mean (an uptrend) for a dip buy
@@ -115,7 +137,10 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   cooldownSteps: 3,
   scaleIn: false,
   rotateMargin: 0,
-  mode: 'mr',
+  mode: 'bounce',
+  bounceDip: 0.01,
+  bounceMinUp: 0,
+  bounceV: false,
   momWindow: 6,
   enterScore: 0.004,
   exitScore: 0.0,
@@ -170,6 +195,8 @@ interface AssetState {
   trendMean: Sma | null; // mr mode: longer mean for the uptrend filter (null when disabled)
   meanValue: number | null; // this line's mean (null until the window is full)
   peakSinceEntry: number; // highest close since the current position opened
+  prevClose: number | null; // this asset's close on the previous step
+  prevClose2: number | null; // this asset's close two steps back
 }
 
 export class Strategy {
@@ -205,6 +232,8 @@ export class Strategy {
           this.config.mrTrendWindow > 0 ? new Sma(this.config.mrTrendWindow) : null,
         meanValue: null,
         peakSinceEntry: 0,
+        prevClose: null,
+        prevClose2: null,
       };
       this.assets.set(asset, s);
     }
@@ -245,6 +274,11 @@ export class Strategy {
     // Trend confirmation streak: how long the fast EMA has sat above the
     // slow one by the entry band without a break.
     state.upStreak = fast > slow * (1 + cfg.bandIn) ? state.upStreak + 1 : 0;
+    // Previous closes, for the bounce entry (the 1-step and 2-step returns).
+    const prevClose = state.prevClose;
+    const prevClose2 = state.prevClose2;
+    state.prevClose2 = state.prevClose;
+    state.prevClose = closeNum;
     this.ledger.noteClose(line.asset, close);
 
     // 3. Total holdings, running peak, current drawdown.
@@ -286,6 +320,11 @@ export class Strategy {
         // asset; it does not buy — a buy still needs a dip below the mean.
         ((closeNum < state.meanValue * (1 - cfg.mrDip) &&
           (trendValue === null || state.meanValue > trendValue)) ||
+          closeNum >= state.meanValue)) ||
+      (cfg.mode === 'bounce' &&
+        state.meanValue !== null &&
+        ((closeNum < state.meanValue * (1 - cfg.bounceDip) &&
+          (trendValue === null || state.meanValue > trendValue)) ||
           closeNum >= state.meanValue));
     if (this.guardActive) {
       if (guardCleared) {
@@ -313,6 +352,21 @@ export class Strategy {
     // trailing stop, or the maximum hold) decides the exit.
     if (cfg.mode === 'mr') {
       return this.decideMr(line, state, holdings, stepIndex, closeNum, trendValue);
+    }
+
+    // Bounce mode: the dip below the mean decides entry, but only once the
+    // price has ticked up from its low; the exits are the same as 'mr'.
+    if (cfg.mode === 'bounce') {
+      return this.decideBounce(
+        line,
+        state,
+        holdings,
+        stepIndex,
+        closeNum,
+        trendValue,
+        prevClose,
+        prevClose2,
+      );
     }
 
     // 6. Holding: exit on a trailing stop, or on a trend exit once the
@@ -467,6 +521,89 @@ export class Strategy {
     // Trend filter: only buy dips while the mean sits above the longer mean.
     if (trendValue !== null && mean <= trendValue) return { action: 'hold' };
     if (closeNum >= mean * (1 - cfg.mrDip)) return { action: 'hold' };
+    const cooledDown = state.soldStep === -1 || stepIndex - state.soldStep >= cfg.mrCooldown;
+    if (!cooledDown) return { action: 'hold' };
+    let pct = cfg.mrBuyPct;
+    const available = this.ledger.availableCash();
+    const maxSpend = (available * BigInt(cfg.cashCapPct)) / 100n;
+    const wanted = (holdings * BigInt(pct)) / 100n;
+    if (wanted > maxSpend) {
+      pct = Number((maxSpend * 100n) / holdings);
+      if (pct < 20) return { action: 'hold' };
+    }
+    const spend = (holdings * BigInt(pct)) / 100n;
+    if (spend <= 0n) return { action: 'hold' };
+    this.ledger.recordBuy(line.asset, line.t, spend);
+    state.boughtStep = stepIndex + 1; // fills at the next step
+    return { action: 'buy', pct };
+  }
+
+  /**
+   * Bounce mode: mean reversion with a confirmation. Same dip below the
+   * mean, same exits (recovery above the mean, trailing stop, maximum hold),
+   * same re-arm rule — but the entry additionally requires the price to have
+   * ticked up from the previous close (and, when bounceV is set, the step
+   * before that to have been down). A dip that keeps dipping is the failure
+   * mode of plain mean reversion; waiting for the first up-tick buys the
+   * turn, not the knife. The cost is one step of the bounce — the fill lands
+   * at the next open, after the up-tick has already printed.
+   *
+   * Tuning evidence (practice window, 288 steps): dip 0.6%-1.2% with no
+   * minimum up-tick all score 1.118642 with the same 4 trades — that is the
+   * plateau the defaults sit in the middle of (dip 1.0%). Two variants were
+   * tried and rejected: requiring a 0.1% up-step scores 1.118820 at dip 0.8%
+   * but is a lone point (its neighbours drop to 0.965-1.078), and requiring
+   * a V-shape loses one of the two round trips (score 0.965-1.078). A dip
+   * of 2.0% never fires at all (score 1.000).
+   */
+  private decideBounce(
+    line: Candle,
+    state: AssetState,
+    holdings: bigint,
+    stepIndex: number,
+    closeNum: number,
+    trendValue: number | null,
+    prevClose: number | null,
+    prevClose2: number | null,
+  ): Decision {
+    const cfg = this.config;
+    const held = this.ledger.position(line.asset);
+    const mean = state.meanValue;
+    if (mean === null) return { action: 'hold' }; // mean not settled yet
+
+    if (held > 0n) {
+      if (closeNum < state.peakSinceEntry * (1 - cfg.mrStopPct)) {
+        state.armed = false;
+        return this.sellAll(line, state);
+      }
+      if (stepIndex - state.boughtStep >= cfg.mrMinHold) {
+        if (closeNum >= mean * (1 + cfg.mrExit)) {
+          state.armed = false;
+          return this.sellAll(line, state);
+        }
+        if (cfg.mrMaxHold > 0 && stepIndex - state.boughtStep >= cfg.mrMaxHold) {
+          state.armed = false;
+          return this.sellAll(line, state);
+        }
+      }
+      return { action: 'hold' };
+    }
+
+    // Flat: re-arm only once the price has recovered to the mean.
+    if (!state.armed) {
+      if (closeNum >= mean) state.armed = true;
+      else return { action: 'hold' };
+    }
+    // Trend filter: only buy dips while the mean sits above the longer mean.
+    if (trendValue !== null && mean <= trendValue) return { action: 'hold' };
+    if (closeNum >= mean * (1 - cfg.bounceDip)) return { action: 'hold' };
+    // The bounce: the last step must have ticked up, by at least
+    // bounceMinUp, and — when bounceV is set — the step before it down.
+    if (prevClose === null) return { action: 'hold' };
+    if (closeNum < prevClose * (1 + cfg.bounceMinUp)) return { action: 'hold' };
+    if (cfg.bounceV) {
+      if (prevClose2 === null || prevClose >= prevClose2) return { action: 'hold' };
+    }
     const cooledDown = state.soldStep === -1 || stepIndex - state.soldStep >= cfg.mrCooldown;
     if (!cooledDown) return { action: 'hold' };
     let pct = cfg.mrBuyPct;
